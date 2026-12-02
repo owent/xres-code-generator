@@ -7,6 +7,9 @@ import re
 ue_api_definition = pb_set.get_custom_variable("ue_api_definition")
 if ue_api_definition:
   ue_api_definition = ue_api_definition + " "
+custom_index_class = pb_set.get_custom_variable("ue_excel_group_custom_index_class")
+if bool(pb_set.get_custom_variable("ue_excel_group_custom_index_include")) != bool(custom_index_class):
+  raise ValueError("Set both ue_excel_group_custom_index_include and ue_excel_group_custom_index_class")
 
 file_path_prefix = os.path.relpath(output_file, output_dir).replace("\\", "/")
 if file_path_prefix.endswith(".cc"):
@@ -303,8 +306,8 @@ ${ue_api_definition}${message_class_name}* ${config_group_wrapper_type_name}::Ge
 %   endfor
 % endfor
 
-EXCEL_CONFIG_UE_LOADER_API UPrxTableCustomIndex*
-UExcelLoaderConfigGroupWrapper::GetCustomIndex(bool& IsValid)
+% if custom_index_class:
+${ue_api_definition}${custom_index_class}* ${config_group_wrapper_type_name}::GetCustomIndex(bool& IsValid)
 {
 	auto Snapshot = GetCache();
 	if (!Snapshot)
@@ -314,8 +317,9 @@ UExcelLoaderConfigGroupWrapper::GetCustomIndex(bool& IsValid)
 	}
 	IsValid = true;
 	FGCScopeGuard GCGuard;
-	UPrxTableCustomIndex* Value = NewObject<UPrxTableCustomIndex>();
+	auto* Value = NewObject<${custom_index_class}>();
 	Value->_InternalBindConfigGroup(Snapshot->Group);
 	Value->ClearInternalFlags(EInternalObjectFlags::Async);
 	return Value;
 }
+% endif

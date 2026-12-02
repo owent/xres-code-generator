@@ -38,6 +38,11 @@ current_file_include_path = ue_excel_loader_include_rule % current_file_include_
 current_file_include_path = re.sub("//+", "/", current_file_include_path)
 %>
 #include "${current_file_include_path}"
+% if any(ue_excel_utils.UECppMessageFieldIsMessage(field) and ue_excel_utils.UECppMessageFieldValid(msg, field) for msg in pb_file.pb_msgs.values() for field in msg.descriptor_proto.field):
+
+#include "Misc/ScopeRWLock.h"
+#include "UObject/GarbageCollection.h"
+% endif
 
 % if protobuf_include_prefix:
 // clang-format off
@@ -57,6 +62,39 @@ current_file_include_path = re.sub("//+", "/", current_file_include_path)
 #include "${protobuf_include_suffix}" // NOLINT(misc-include-cleaner)
 // clang-format on
 % endif
+
+<%def name="get_cached_child(field, child_class, cache, key, native_value)" buffered="True">\
+    {
+        FReadScopeLock ReadLock(cached_${field}_lock_);
+% if key:
+        if (const auto* Existing = ${cache}.Find(${key}))
+        {
+            return Existing->Get();
+        }
+% else:
+        if (${cache})
+        {
+            return ${cache}.Get();
+        }
+% endif
+    }
+
+    FGCScopeGuard GCGuard;
+    FWriteScopeLock WriteLock(cached_${field}_lock_);
+% if key:
+    auto& Cached = ${cache}.FindOrAdd(${key});
+% else:
+    auto& Cached = ${cache};
+% endif
+    if (!Cached)
+    {
+        auto* Value = NewObject<${child_class}>(this);
+        Value->_InternalBindLifetime(lifetime_, ${native_value});
+        Cached = Value;
+        Value->ClearInternalFlags(EInternalObjectFlags::Async);
+    }
+    return Cached.Get();
+</%def>\
 
 % for message_full_path in dict(sorted(pb_file.pb_msgs.items())):
 <%
@@ -163,16 +201,7 @@ ${ue_api_definition}const ${field_message_cpp_ue_value_type_name} ${message_clas
 %           if field_message_cpp_ue_value_type_name == "FString":
     return FString(UTF8_TO_TCHAR(iter->second.c_str()));
 %           elif ue_excel_utils.UECppMessageFieldIsMessage(field_message_with_map_kv_fields[2]):
-    auto& cached_map = cached_find_${message_field_var_name}_;
-    auto cached_iter = cached_map.Find(Index);
-    if (cached_iter != nullptr && *cached_iter != nullptr)
-    {
-        return *cached_iter;
-    }
-    ${field_message_cpp_ue_value_type_name} Value = NewObject<${field_message_cpp_ue_value_origin_type_name}>(this);
-    Value->_InternalBindLifetime(lifetime_, iter->second);
-    cached_map.Add(Index, Value);
-    return Value;
+${get_cached_child(message_field_var_name, field_message_cpp_ue_value_origin_type_name, 'cached_find_' + message_field_var_name + '_', 'Index', 'iter->second')}\
 %           else:
     return static_cast<${field_message_cpp_ue_value_type_name}>(iter->second);
 %           endif
@@ -180,23 +209,28 @@ ${ue_api_definition}const ${field_message_cpp_ue_value_type_name} ${message_clas
 
 ${ue_api_definition}const TArray<${cpp_ue_field_type_name}>& ${message_class_name}::GetAllOf${message_field_var_name}()
 {
-    if (cached_all_${message_field_var_name}_initialized_)
-    {
-        return cached_all_${message_field_var_name}_;
-    }
-    cached_all_${message_field_var_name}_initialized_ = true;
     if (nullptr == current_message_)
     {
-        return cached_all_${message_field_var_name}_;
+        static const TArray<${cpp_ue_field_type_name}> EmptyArray;
+        return EmptyArray;
     }
-    auto& map_entrys = reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}();
-    cached_all_${message_field_var_name}_.Reserve(static_cast<TArray<${cpp_ue_field_type_name}>::SizeType>(map_entrys.size()));
-    for(auto& item : map_entrys)
+
+    std::call_once(cached_all_${message_field_var_name}_once_, [this]
     {
-        ${cpp_ue_field_type_name} Value = NewObject<${cpp_ue_field_origin_type_name}>(this);
-        Value->_InternalBindLifetime(lifetime_, &item);
-        cached_all_${message_field_var_name}_.Emplace(Value);
-    }
+        const auto& Entries = reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}();
+        {
+            FGCScopeGuard GCGuard;
+            cached_all_${message_field_var_name}_.Reserve(static_cast<int32>(Entries.size()));
+        }
+        for (const auto& Item : Entries)
+        {
+            FGCScopeGuard GCGuard;
+            auto* Value = NewObject<${cpp_ue_field_origin_type_name}>(this);
+            Value->_InternalBindLifetime(lifetime_, &Item);
+            cached_all_${message_field_var_name}_.Emplace(Value);
+            Value->ClearInternalFlags(EInternalObjectFlags::Async);
+        }
+    });
 
     return cached_all_${message_field_var_name}_;
 }
@@ -204,62 +238,38 @@ ${ue_api_definition}const TArray<${cpp_ue_field_type_name}>& ${message_class_nam
 
 ${ue_api_definition}const TArray<${cpp_ue_field_type_name}>& ${message_class_name}::GetAllOf${message_field_var_name}()
 {
-%          if ue_excel_utils.UECppMessageFieldIsMessage(pb_field_proto):
-    if (cached_all_${message_field_var_name}_initialized_)
-    {
-        return cached_all_${message_field_var_name}_;
-    }
-    cached_all_${message_field_var_name}_initialized_ = true;
     if (nullptr == current_message_)
     {
-        return cached_all_${message_field_var_name}_;
-    }
-
-    auto& array_entrys = reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}();
-    cached_all_${message_field_var_name}_.Reserve(static_cast<TArray<${cpp_ue_field_type_name}>::SizeType>(array_entrys.size()));
-    for(auto& item : array_entrys)
-    {
-        ${cpp_ue_field_type_name} Value = NewObject<${cpp_ue_field_origin_type_name}>(this);
-        if (nullptr != Value)
-        {
-            Value->_InternalBindLifetime(lifetime_, item);
-            cached_all_${message_field_var_name}_.Emplace(Value);
-        }
-    }
-
-    return cached_all_${message_field_var_name}_;
-%          else:
-    static const TArray<${cpp_ue_field_type_name}> EmptyArray;
-    if (nullptr == current_message_)
-    {
+        static const TArray<${cpp_ue_field_type_name}> EmptyArray;
         return EmptyArray;
     }
 
-    if (cached_all_${message_field_var_name}_initialized_)
+    std::call_once(cached_all_${message_field_var_name}_once_, [this]
     {
-        return cached_all_${message_field_var_name}_;
-    }
-    cached_all_${message_field_var_name}_initialized_ = true;
-
-    auto& array_entrys = reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}();
-    cached_all_${message_field_var_name}_.Reserve(static_cast<TArray<${cpp_ue_field_type_name}>::SizeType>(array_entrys.size()));
-    for(auto& item : array_entrys)
-    {
+        const auto& Entries = reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}();
+        cached_all_${message_field_var_name}_.Reserve(static_cast<int32>(Entries.size()));
+%          if ue_excel_utils.UECppMessageFieldIsMessage(pb_field_proto):
+        for (int64 Index = 0; Index < Entries.size(); ++Index)
+        {
+            bool IsValid;
+            auto* Value = Get${message_field_var_name}(Index, IsValid);
+            cached_all_${message_field_var_name}_.Emplace(const_cast<${cpp_ue_field_origin_type_name}*>(Value));
+        }
+%          else:
+        for (const auto& Item : Entries)
+        {
 %            if cpp_ue_field_type_name == "bool":
-        cached_all_${message_field_var_name}_.Emplace(item);
-%            elif cpp_ue_field_type_name == "float":
-        cached_all_${message_field_var_name}_.Emplace(static_cast<float>(item));
+            cached_all_${message_field_var_name}_.Emplace(Item);
 %            elif cpp_ue_field_type_name == "FString":
-        cached_all_${message_field_var_name}_.Emplace(FString(UTF8_TO_TCHAR(item.c_str())));
-%            elif ue_excel_utils.UECppMessageFieldIsEnum(pb_field_proto):
-        cached_all_${message_field_var_name}_.Emplace(static_cast<${cpp_ue_field_type_name}>(item));
+            cached_all_${message_field_var_name}_.Emplace(FString(UTF8_TO_TCHAR(Item.c_str())));
 %            else:
-        cached_all_${message_field_var_name}_.Emplace(static_cast<${cpp_ue_field_type_name}>(item));
+            cached_all_${message_field_var_name}_.Emplace(static_cast<${cpp_ue_field_type_name}>(Item));
 %            endif
-    }
+        }
+%          endif
+    });
 
     return cached_all_${message_field_var_name}_;
-%          endif
 }
 
 ${ue_api_definition}const ${cpp_ue_field_type_name} ${message_class_name}::Get${message_field_var_name}(int64 Index, bool& IsValid)
@@ -283,17 +293,7 @@ ${ue_api_definition}const ${cpp_ue_field_type_name} ${message_class_name}::Get${
     }
 
 %          if ue_excel_utils.UECppMessageFieldIsMessage(pb_field_proto):
-    auto* cached_ptr = cached_index_${message_field_var_name}_.Find(Index);
-    if (cached_ptr != nullptr && *cached_ptr != nullptr)
-    {
-        return *cached_ptr;
-    }
-    ${cpp_ue_field_type_name} Value = NewObject<${cpp_ue_field_origin_type_name}>(this);
-    Value->_InternalBindLifetime(lifetime_, reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}(
-        static_cast<int>(Index)
-    ));
-    cached_index_${message_field_var_name}_.Add(Index, Value);
-    return Value;
+${get_cached_child(message_field_var_name, cpp_ue_field_origin_type_name, 'cached_index_' + message_field_var_name + '_', 'Index', 'reinterpret_cast<const ' + cpp_pb_message_type + '*>(current_message_)->' + cpp_pb_field_var_name + '(static_cast<int>(Index))')}\
 %          elif cpp_ue_field_type_name == "FString":
     return FString(UTF8_TO_TCHAR((reinterpret_cast<const ${cpp_pb_message_type}*>(current_message_)->${cpp_pb_field_var_name}(
         static_cast<int>(Index)
@@ -348,13 +348,7 @@ else:
   message_field_var_get_data_codes = 'reinterpret_cast<const ' + cpp_pb_message_type + '*>(current_message_)->' + cpp_pb_field_var_name + '()'
 %>
 %            if ue_excel_utils.UECppMessageFieldIsMessage(pb_field_proto):
-    if (cached_${message_field_var_name}_ != nullptr)
-    {
-        return cached_${message_field_var_name}_;
-    }
-    cached_${message_field_var_name}_ = NewObject<${cpp_ue_field_origin_type_name}>(this);
-    cached_${message_field_var_name}_->_InternalBindLifetime(lifetime_, ${message_field_var_get_data_codes});
-    return cached_${message_field_var_name}_;
+${get_cached_child(message_field_var_name, cpp_ue_field_origin_type_name, 'cached_' + message_field_var_name + '_', None, message_field_var_get_data_codes)}\
 %            elif cpp_ue_field_type_name == "FString":
     return FString(UTF8_TO_TCHAR((${message_field_var_get_data_codes}.c_str())));
 %            else:

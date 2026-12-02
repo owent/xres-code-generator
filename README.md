@@ -118,6 +118,8 @@ python "$REPO_DIR/xrescode-gen.py" -i "$REPO_DIR/template" -p "$REPO_DIR/sample/
     "$@"
 ```
 
+To generate `GetCustomIndex()`, set both `ue_excel_group_custom_index_include` to the header path and `ue_excel_group_custom_index_class` to the UObject class name. The class must provide `_InternalBindConfigGroup(const std::shared_ptr<config_group_t>&)` using the generated configuration group type.
+
 Also, we can use `UEBPProtocol.h.mako` and `UEBPProtocol.cpp.mako` to generate protocol codes for Blueprints.
 
 ```bash

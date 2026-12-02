@@ -43,13 +43,23 @@ elif current_file_include_path.endswith(".hpp"):
   current_file_include_prefix = current_file_include_path[:-4]
 else:
   current_file_include_prefix = current_file_include_path
+
+valid_fields = [field for msg in pb_file.pb_msgs.values()
+                for field in msg.descriptor_proto.field
+                if ue_excel_utils.UECppMessageFieldValid(msg, field)]
 %>
 #pragma once
 
 #include "CoreMinimal.h"
 #include "Containers/Array.h"
+% if any(ue_excel_utils.UECppMessageFieldIsMessage(field) for field in valid_fields):
+#include "HAL/CriticalSection.h"
+% endif
 
 #include <memory>
+% if any(ue_excel_utils.UECppMessageFieldIsRepeated(field) for field in valid_fields):
+#include <mutex>
+% endif
 
 % if include_headers:
 %   if protobuf_include_prefix:
@@ -274,6 +284,7 @@ cache_map_key_type = ue_excel_utils.UECppMessageFieldTypeName(cache_map_kv_field
 cache_map_value_type = ue_excel_utils.UECppMessageFieldTypeName(cache_map_kv_fields[0], cache_map_kv_fields[2])
 %>
 %           if ue_excel_utils.UECppMessageFieldIsMessage(cache_map_kv_fields[2]):
+    FRWLock cached_${cache_field_var_name}_lock_;
     UPROPERTY()
     TMap<${cache_map_key_type}, TObjectPtr<${cache_map_value_type}>> cached_find_${cache_field_var_name}_;
 %           endif
@@ -283,20 +294,19 @@ cache_map_value_type = ue_excel_utils.UECppMessageFieldTypeName(cache_map_kv_fie
 %           else:
     TArray<${cache_cpp_ue_field_type_name}> cached_all_${cache_field_var_name}_;
 %           endif
-    bool cached_all_${cache_field_var_name}_initialized_ = false;
+    std::once_flag cached_all_${cache_field_var_name}_once_;
 %         else:
 %           if ue_excel_utils.UECppMessageFieldIsMessage(cache_pb_field_proto):
+    FRWLock cached_${cache_field_var_name}_lock_;
     UPROPERTY()
     TMap<int64, TObjectPtr<${cache_cpp_ue_field_origin_type_name}>> cached_index_${cache_field_var_name}_;
-    UPROPERTY()
-    TArray<TObjectPtr<${cache_cpp_ue_field_origin_type_name}>> cached_all_${cache_field_var_name}_;
-%           else:
-    TArray<${cache_cpp_ue_field_type_name}> cached_all_${cache_field_var_name}_;
 %           endif
-    bool cached_all_${cache_field_var_name}_initialized_ = false;
+    TArray<${cache_cpp_ue_field_type_name}> cached_all_${cache_field_var_name}_;
+    std::once_flag cached_all_${cache_field_var_name}_once_;
 %         endif
 %       else:
 %         if (not ue_excel_utils.UECppMessageIsMap(message_inst.descriptor_proto) or cache_pb_field_proto.name == "key" or cache_pb_field_proto.name == "value") and ue_excel_utils.UECppMessageFieldIsMessage(cache_pb_field_proto):
+    FRWLock cached_${cache_field_var_name}_lock_;
     UPROPERTY()
     TObjectPtr<${cache_cpp_ue_field_origin_type_name}> cached_${cache_field_var_name}_ = nullptr;
 %         endif

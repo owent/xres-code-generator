@@ -7,6 +7,10 @@ import re
 ue_api_definition = pb_set.get_custom_variable("ue_api_definition")
 if ue_api_definition:
   ue_api_definition = ue_api_definition + " "
+custom_index_include = pb_set.get_custom_variable("ue_excel_group_custom_index_include")
+custom_index_class = pb_set.get_custom_variable("ue_excel_group_custom_index_class")
+if bool(custom_index_include) != bool(custom_index_class):
+  raise ValueError("Set both ue_excel_group_custom_index_include and ue_excel_group_custom_index_class")
 
 file_path_prefix = os.path.relpath(output_file, output_dir).replace("\\", "/")
 if file_path_prefix.endswith(".h"):
@@ -54,8 +58,10 @@ current_file_include_path = re.sub("//+", "/", current_file_include_path)
 %   endif
 % endfor
 
-#include "PrxTableCustomIndex.h"
+% if custom_index_include:
+#include "${custom_index_include}"
 
+% endif
 #include "${os.path.basename(file_path_prefix)}.generated.h"
 
 ${pb_loader.CppNamespaceBegin(global_package)}
@@ -107,9 +113,11 @@ message_class_name = ue_excel_utils.UECppUClassName(message_inst)
 %   endfor
 % endfor
 
-	UFUNCTION(BlueprintCallable, Category = "Excel Config UPrxTableCustomIndex")
-	UPrxTableCustomIndex* GetCustomIndex(bool& IsValid);
+% if custom_index_class:
+    UFUNCTION(BlueprintCallable, Category = "Excel Config ${custom_index_class}")
+    ${custom_index_class}* GetCustomIndex(bool& IsValid);
 
+% endif
 private:
     struct FCache;
     std::shared_ptr<FCache> GetCache() const;

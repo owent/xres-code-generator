@@ -27,6 +27,7 @@ if not ue_excel_loader_include_rule:
 
 #include "CoreMinimal.h"
 #include "Containers/Array.h"
+#include "HAL/CriticalSection.h"
 
 #include <memory>
 
@@ -52,6 +53,8 @@ current_file_include_path = re.sub("//+", "/", current_file_include_path)
 #include "${current_file_include_path}"
 %   endif
 % endfor
+
+#include "PrxTableCustomIndex.h"
 
 #include "${os.path.basename(file_path_prefix)}.generated.h"
 
@@ -103,6 +106,14 @@ message_class_name = ue_excel_utils.UECppUClassName(message_inst)
 %     endfor
 %   endfor
 % endfor
+
+	UFUNCTION(BlueprintCallable, Category = "Excel Config UPrxTableCustomIndex")
+	UPrxTableCustomIndex* GetCustomIndex(bool& IsValid);
+
 private:
-    std::shared_ptr<${pb_loader.CppFullPath(global_package)}config_group_t> config_group_;
+    struct FCache;
+    std::shared_ptr<FCache> GetCache() const;
+
+    mutable FRWLock CacheLock;
+    std::shared_ptr<FCache> Cache;
 };

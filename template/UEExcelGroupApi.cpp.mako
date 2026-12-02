@@ -44,6 +44,68 @@ current_file_include_path = re.sub("//+", "/", current_file_include_path)
 #include "${current_file_include_path}"
 
 #include "${config_manager_include}"
+#include "Misc/ScopeRWLock.h"
+#include "UObject/GarbageCollection.h"
+#include "UObject/StrongObjectPtr.h"
+
+struct ${config_group_wrapper_type_name}::FCache
+{
+    explicit FCache(const std::shared_ptr<${pb_loader.CppFullPath(global_package)}config_group_t>& InGroup)
+        : Group(InGroup)
+    {
+    }
+
+    template <typename WrapperType, typename RowType>
+    WrapperType* GetOrCreateRow(const std::shared_ptr<RowType>& Row)
+    {
+        auto& Shard = RowShards[PointerHash(Row.get()) % UE_ARRAY_COUNT(RowShards)];
+        {
+            FReadScopeLock ReadLock(Shard.Lock);
+            if (const auto* Existing = Shard.Rows.Find(Row.get()))
+            {
+                return static_cast<WrapperType*>(Existing->Get());
+            }
+        }
+
+        FGCScopeGuard GCGuard;
+        FWriteScopeLock WriteLock(Shard.Lock);
+        auto& Cached = Shard.Rows.FindOrAdd(Row.get());
+        if (!Cached)
+        {
+            WrapperType* Value = NewObject<WrapperType>();
+            Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(Row), *Row);
+            Cached.Reset(Value);
+            // Publish the GC reference before releasing the worker-created object's Async flag.
+            Value->ClearInternalFlags(EInternalObjectFlags::Async);
+        }
+        return static_cast<WrapperType*>(Cached.Get());
+    }
+
+    const std::shared_ptr<${pb_loader.CppFullPath(global_package)}config_group_t> Group;
+    struct FRowShard
+    {
+        FRWLock Lock;
+        TMap<const void*, TStrongObjectPtr<UObject>> Rows;
+    };
+    FRowShard RowShards[16];
+% for message_inst in pb_set.generate_message:
+<%
+message_class_name = ue_excel_utils.UECppUClassName(message_inst)
+%>
+%   for loader in message_inst.loaders:
+%     for code_index in loader.code.indexes:
+<%
+cache_name = loader.get_cpp_public_var_name() + "_" + code_index.name
+%>
+    FRWLock index_lock_${cache_name}_;
+    std::shared_ptr<const TArray<${message_class_name}*>> cached_all_${cache_name}_;
+%       if code_index.is_list():
+    TMap<const void*, std::shared_ptr<const TArray<${message_class_name}*>>> cached_lists_${cache_name}_;
+%       endif
+%     endfor
+%   endfor
+% endfor
+};
 
 ${ue_api_definition}${config_group_wrapper_type_name}::${config_group_wrapper_type_name}() : Super()
 {
@@ -51,7 +113,22 @@ ${ue_api_definition}${config_group_wrapper_type_name}::${config_group_wrapper_ty
 
 ${ue_api_definition}void ${config_group_wrapper_type_name}::_InternalBindConfigGroup(const std::shared_ptr<${pb_loader.CppFullPath(global_package)}config_group_t>& ConfigGroup)
 {
-    config_group_ = ConfigGroup;
+    std::shared_ptr<FCache> Previous;
+    {
+        FWriteScopeLock WriteLock(CacheLock);
+        if (Cache && Cache->Group == ConfigGroup)
+        {
+            return;
+        }
+        Previous = std::move(Cache);
+        Cache = ConfigGroup ? std::make_shared<FCache>(ConfigGroup) : nullptr;
+    }
+}
+
+std::shared_ptr<${config_group_wrapper_type_name}::FCache> ${config_group_wrapper_type_name}::GetCache() const
+{
+    FReadScopeLock ReadLock(CacheLock);
+    return Cache;
 }
 
 % for message_inst in pb_set.generate_message:
@@ -62,88 +139,134 @@ message_class_name = ue_excel_utils.UECppUClassName(message_inst)
 %   for loader in message_inst.loaders:
     // ---------------------------------------- ${loader.code.class_name} ----------------------------------------
 %     for code_index in loader.code.indexes:
+<%
+cache_name = loader.get_cpp_public_var_name() + "_" + code_index.name
+%>
 ${ue_api_definition}int64 ${config_group_wrapper_type_name}::Get${pb_loader.MakoToCamelName(loader.code.class_name)}_SizeOf_${pb_loader.MakoToCamelName(code_index.name)}()
 {
-    if(!config_group_)
+    auto Snapshot = GetCache();
+    if (!Snapshot)
     {
         return 0;
     }
-    return static_cast<int64>(config_group_->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}().size());
+    return static_cast<int64>(Snapshot->Group->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}().size());
 }
 
 ${ue_api_definition}TArray<${message_class_name}*> ${config_group_wrapper_type_name}::GetAll${pb_loader.MakoToCamelName(loader.code.class_name)}_Of_${pb_loader.MakoToCamelName(code_index.name)}()
 {
-    TArray<${message_class_name}*> Ret;
-    if(!config_group_)
+    auto Snapshot = GetCache();
+    if (!Snapshot)
     {
-      return Ret;
+        return {};
     }
 
+    std::shared_ptr<const TArray<${message_class_name}*>> Cached;
+    {
+        FReadScopeLock ReadLock(Snapshot->index_lock_${cache_name}_);
+        Cached = Snapshot->cached_all_${cache_name}_;
+    }
+    if (Cached)
+    {
+        return *Cached;
+    }
+
+    const auto& Items = Snapshot->Group->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}();
+    TArray<${message_class_name}*> Ret;
 %       if code_index.is_list():
     size_t TotalSize = 0;
-    for(auto& item_list : config_group_->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}())
+    for(const auto& item_list : Items)
     {
         TotalSize += item_list.second->size();
     }
-    Ret.Reserve(static_cast<TArray<${message_class_name}>::SizeType>(TotalSize));
-    for(auto& item_list : config_group_->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}())
+    Ret.Reserve(static_cast<int32>(TotalSize));
+    for(const auto& item_list : Items)
     {
-        for(auto& item : *item_list.second)
+        for(const auto& item : *item_list.second)
         {
-            ${message_class_name}* Value = NewObject<${message_class_name}>();
-            Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(item), *item);
-            Ret.Emplace(Value);
+            Ret.Emplace(Snapshot->GetOrCreateRow<${message_class_name}>(item));
         }
     }
 %       else:
-    Ret.Reserve(static_cast<TArray<${message_class_name}>::SizeType>(config_group_->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}().size()));
-    for(auto& item : config_group_->${loader.get_cpp_public_var_name()}.get_all_of_${code_index.name}())
+    Ret.Reserve(static_cast<int32>(Items.size()));
+    for(const auto& item : Items)
     {
-        ${message_class_name}* Value = NewObject<${message_class_name}>();
-        Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(item.second), *item.second);
-        Ret.Emplace(Value);
+        Ret.Emplace(Snapshot->GetOrCreateRow<${message_class_name}>(item.second));
     }
 %       endif
-    return Ret;
+    auto Result = std::make_shared<const TArray<${message_class_name}*>>(MoveTemp(Ret));
+    {
+        FWriteScopeLock WriteLock(Snapshot->index_lock_${cache_name}_);
+        auto& Existing = Snapshot->cached_all_${cache_name}_;
+        if (!Existing)
+        {
+            Existing = Result;
+        }
+        Cached = Existing;
+    }
+    return *Cached;
 }
 %       if code_index.is_list():
 
 ${ue_api_definition}TArray<${message_class_name}*> ${config_group_wrapper_type_name}::GetRow${pb_loader.MakoToCamelName(loader.code.class_name)}_AllOf_${pb_loader.MakoToCamelName(code_index.name)}(${ue_excel_utils.UECppGetLoaderIndexKeyDecl(message_inst, code_index)}, bool& IsValid)
 {
-    TArray<${message_class_name}*> Ret;
-    if(!config_group_)
+    auto Snapshot = GetCache();
+    if (!Snapshot)
     {
         IsValid = false;
-        return Ret;
+        return {};
     }
 
-    auto item_list = config_group_->${loader.get_cpp_public_var_name()}.get_list_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)});
+    auto item_list = Snapshot->Group->${loader.get_cpp_public_var_name()}.get_list_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)});
     if (nullptr == item_list)
     {
         IsValid = false;
-        return Ret;
+        return {};
     }
     IsValid = true;
 
-    Ret.Reserve(static_cast<TArray<${message_class_name}>::SizeType>(item_list->size()));
-    for(auto& item : *item_list) {
-        ${message_class_name}* Value = NewObject<${message_class_name}>();
-        Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(item), *item);
-        Ret.Emplace(Value);
+    // The native index resolves composite keys and owns the list for this snapshot.
+    auto& Lists = Snapshot->cached_lists_${cache_name}_;
+    const int32 RowCount = static_cast<int32>(item_list->size());
+    std::shared_ptr<const TArray<${message_class_name}*>> Cached;
+    {
+        FReadScopeLock ReadLock(Snapshot->index_lock_${cache_name}_);
+        Cached = Lists.FindRef(item_list.get());
+    }
+    if (Cached && Cached->Num() == RowCount)
+    {
+        return *Cached;
     }
 
-    return Ret;
+    TArray<${message_class_name}*> Rows;
+    Rows.Reserve(RowCount);
+    for(const auto& item : *item_list)
+    {
+        Rows.Emplace(Snapshot->GetOrCreateRow<${message_class_name}>(item));
+    }
+    auto Result = std::make_shared<const TArray<${message_class_name}*>>(MoveTemp(Rows));
+    {
+        FWriteScopeLock WriteLock(Snapshot->index_lock_${cache_name}_);
+        auto& Existing = Lists.FindOrAdd(item_list.get());
+        if (!Existing || Existing->Num() != RowCount)
+        {
+            Existing = Result;
+        }
+        Cached = Existing;
+    }
+
+    return *Cached;
 }
 
 ${ue_api_definition}${message_class_name}* ${config_group_wrapper_type_name}::GetRow${pb_loader.MakoToCamelName(loader.code.class_name)}_Of_${pb_loader.MakoToCamelName(code_index.name)}(${ue_excel_utils.UECppGetLoaderIndexKeyDecl(message_inst, code_index)}, int64 Index, bool& IsValid)
 {
-    if(!config_group_)
+    auto Snapshot = GetCache();
+    if (!Snapshot)
     {
         IsValid = false;
         return nullptr;
     }
 
-    auto item = config_group_->${loader.get_cpp_public_var_name()}.get_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)}, static_cast<size_t>(Index));
+    auto item = Snapshot->Group->${loader.get_cpp_public_var_name()}.get_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)}, static_cast<size_t>(Index));
     if (!item)
     {
         IsValid = false;
@@ -151,21 +274,20 @@ ${ue_api_definition}${message_class_name}* ${config_group_wrapper_type_name}::Ge
     }
 
     IsValid = true;
-    ${message_class_name}* Value = NewObject<${message_class_name}>();
-    Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(item), *item);
-    return Value;
+    return Snapshot->GetOrCreateRow<${message_class_name}>(item);
 }
 %       else:
 
 ${ue_api_definition}${message_class_name}* ${config_group_wrapper_type_name}::GetRow${pb_loader.MakoToCamelName(loader.code.class_name)}_Of_${pb_loader.MakoToCamelName(code_index.name)}(${ue_excel_utils.UECppGetLoaderIndexKeyDecl(message_inst, code_index)}, bool& IsValid)
 {
-    if(!config_group_)
+    auto Snapshot = GetCache();
+    if (!Snapshot)
     {
         IsValid = false;
         return nullptr;
     }
 
-    auto item = config_group_->${loader.get_cpp_public_var_name()}.get_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)});
+    auto item = Snapshot->Group->${loader.get_cpp_public_var_name()}.get_by_${code_index.name}(${ue_excel_utils.UECppGetLoaderIndexKeyParams(message_inst, code_index)});
     if (!item)
     {
         IsValid = false;
@@ -173,12 +295,27 @@ ${ue_api_definition}${message_class_name}* ${config_group_wrapper_type_name}::Ge
     }
 
     IsValid = true;
-    ${message_class_name}* Value = NewObject<${message_class_name}>();
-    Value->_InternalBindLifetime(std::static_pointer_cast<const ::google::protobuf::Message>(item), *item);
-    return Value;
+    return Snapshot->GetOrCreateRow<${message_class_name}>(item);
 }
 %       endif
 
 %     endfor
 %   endfor
 % endfor
+
+EXCEL_CONFIG_UE_LOADER_API UPrxTableCustomIndex*
+UExcelLoaderConfigGroupWrapper::GetCustomIndex(bool& IsValid)
+{
+	auto Snapshot = GetCache();
+	if (!Snapshot)
+	{
+		IsValid = false;
+		return nullptr;
+	}
+	IsValid = true;
+	FGCScopeGuard GCGuard;
+	UPrxTableCustomIndex* Value = NewObject<UPrxTableCustomIndex>();
+	Value->_InternalBindConfigGroup(Snapshot->Group);
+	Value->ClearInternalFlags(EInternalObjectFlags::Async);
+	return Value;
+}
